@@ -6096,3 +6096,351 @@ Estimated remaining effort, based on the reference port's own timeline (10 days 
 setup wizard on a Qualcomm device with an easier starting point): 3-6 weeks of focused work
 for this phone to reach a HarmonyOS desktop.  The infrastructure built today removes most
 of the repeated guesswork; what remains is kernel and HAL work rather than trial and error.
+
+---
+
+## Appendix BS. The 182 MiB AVB tail was rejecting every boot image; HarmonyOS init now runs as PID 1; and the samgr wall is a deliberately installed wrapper
+
+Written after the 2026-11-29 session, which started from Android, reproduced the previous
+session's successful boot, pushed a custom kernel all the way to a working image, and ended
+with the phone being restored by hand.  Two findings in here invalidate conclusions from
+earlier appendices, and one of them explains why months of "the kernel is running" were
+actually a silent fallback boot.
+
+### BS.1 The AVB tail trap (this is the big one)
+
+Every boot image built in the previous months kept the stock image's **182,403,072-byte AVB
+tail** (`bootimg4.py pack --keep-tail`).  The arm64 header was byte-identical to stock apart
+from `ramdisk_size`, and `fastboot flash` accepted the image, so it looked correct.
+
+It is not.  With the tail present the bootloader **rejects the image and silently boots the
+other slot instead**:
+
+```
+fastboot flash boot_a custom.img     -> OKAY
+fastboot reboot                      -> phone shows the OnePlus logo for minutes
+                                        and neither adb nor fastboot ever appears
+```
+
+That "phone stays on the logo and does not fall back to fastboot" behaviour was read as
+"the custom init is running" throughout this project.  It was the **other slot's stock
+Android** booting and failing on its encrypted data partition.  It also means the earlier
+conclusions that "the custom ramdisk / the custom kernel never executes" were wrong: those
+images were never executed at all.
+
+The old session's working images were the clue - they were **50.9 MB and 47.9 MB with no
+tail at all**:
+
+```
+boot_m0b.img          kernel 48,114,492  ramdisk 2,835,637  total  50,958,336
+boot_m0b_preinit.img  kernel 48,114,492  ramdisk 2,835,637  total  47,898,624
+```
+
+and they booted.  Stripping the tail from the stock kernel + test105 ramdisk (total
+17,211,392 bytes) made the same image boot and run the init.  **Rule: never keep the AVB
+tail on a custom boot image for this device.**  Verification is disabled through the
+per-slot vbmeta (appendix BR.1), so the tail buys nothing and costs everything.
+
+Two corollaries:
+
+* The kernel inside a boot image may be either a raw `Image` or an `Image.gz`; both are
+  accepted.  The stock image ships gzip (`1f 8b`), the old session's working images shipped
+  a raw 44-48 MB `Image`.  The tail is what matters.
+* Always verify a boot with an **observable channel** (BS.2), never by "it did not fall back
+  to fastboot".
+
+### BS.2 The observation channels that actually work
+
+```
+logdump partition (512 MiB):
+  offset 0        the preinit's own rlog (test105 writes "V59 blocks=131 ..." here)
+  offset 4 MiB    the kernel log capture: the bootloader writes the full kernel log
+                  starting with "V60: kernel log capture running (logdump+4MiB)"
+  elsewhere       HarmonyOS userspace hilog lines ("HiLogAdapter_init: ...")
+```
+
+Reading them from TWRP:
+
+```sh
+dd if=/dev/block/by-name/logdump bs=1M skip=4 count=16 | strings    # kernel log
+dd if=/dev/block/by-name/logdump bs=1M skip=0 count=16 | strings    # preinit rlog
+```
+
+`fastboot erase logdump` works and gives a clean slate.  `dd if=/dev/zero of=...` from TWRP
+reported "0 bytes copied" and changed nothing, so erase it through fastboot instead.
+pstore/ramoops is present in the DTB (`ramoops_region`) but never registers a device, so
+`/sys/fs/pstore` stays empty and cannot be used.
+
+This channel is what proved the fallback-boot theory: an image with the tail produced a log
+whose kernel version was the **stock** `5.10.236-o-g5012cb8f472f`, while the same image
+without the tail produced a fresh `Run /init as init process` followed by our init.
+
+### BS.3 The HarmonyOS boot that now works
+
+Ingredients, all verified in one boot:
+
+```
+super partition   /root/super/super_raw.img  (11,274,289,152 bytes, OH logical partitions:
+                  system, sys_prod, vendor, chip_prod, cust)
+userdata          plain f2fs (make_f2fs -f -l data /dev/block/by-name/userdata)
+boot_a            stock ColorOS kernel + preinit_test105 ramdisk, NO AVB tail (17.2 MB)
+vendor_boot_a     stock
+vbmeta* (9)       verification disabled (Flags 2, appendix BR.1)
+```
+
+What the log then shows:
+
+```
+Run /init as init process
+hmos-preinit: MAIN START: hmos-preinit v205 is running (kfd=0)
+hmos-preinit: modules: 144 entries, ok=144 fail=0 (multi-pass)
+hmos-preinit: block devices after 1s: 131
+hmos-preinit: ueventd: 163 block nodes, 125 by-name links
+hmos-preinit: super=/dev/block/by-name/super (8:6) LP v10.2, 17 partitions
+hmos-preinit: mapped system -> dm-0 (1 extents)
+dm system/dm-0, dm sys_prod/dm-1, dm vendor/dm-2, dm chip_prod/dm-3, dm cust/dm-4
+OHOS-STAGE[1] C: overlay_init_dir
+OHOS-STAGE[1] G: pristine_samgr done
+[pid=1][Init][INFO][init_firststage.c:166]Start init first stage.
+[pid=1][Init][INFO][init_common_service.c:650]ServiceStart starting:hilogd
+[pid=1][Init][INFO][init_common_service.c:676]ServiceStart started info hilogd(pid 502 uid 0)
+[pid=1][Init][INFO][init_common_cmds.c:773]Execute command "load_access_token_id" took 360 ms
+[pid=1][PARAM][INFO][param_dac.c:207]Load parameter label total 15 success
+    /system/etc/param/access_token.para.dac
+[pid=1][Init][INFO][boot_detector_init.cpp:119]bootfail ServiceLaunch name: bootevent.samgr.ready
+bootfail ServiceLaunch name: bootevent.powermgr.ready
+bootfail ServiceLaunch name: bootevent.renderservice.ready
+bootfail ServiceLaunch name: bootevent.bootanimation.started
+bootfail ServiceLaunch name: bootevent.appfwk.ready
+bootfail ServiceLaunch name: bootevent.lockscreen.ready
+```
+
+So the init ran as PID 1, hilogd came up, the parameter service loaded its dac files, and
+the init went on to launch samgr, powermgr, render_service, bootanimation, appfwk and the
+lock screen.  **This is the previous session's state reproduced end to end.**
+
+Also visible and still unfixed:
+
+```
+[pid=1][Init][ERROR][boot_detector_init.c:115]bootfail SetBootStage failed ret = -1
+    (the bbox ioctl the init uses to report its boot stage; /dev/bbox does not exist
+     on this phone - the reference port patched the kernel for exactly this)
+[pid=1][PARAM][WARNING][param_server.c:408]Set param 'bootevent.*' error:107
+    with only add mode
+HiLogAdapter_init: Can't connect to server. Errno: 2
+    (hilogd is up but /dev/unix/socket/hilogInput does not appear)
+```
+
+### BS.4 The samgr wall, explained properly
+
+The service storm
+
+```
+SAMGR: samgrClient regObject=null,callPid:256 ...     (13,369 ... 34,794 lines per boot)
+```
+
+is **not** a kernel or access-token problem in the first instance.  The preinit installs a
+wrapper:
+
+```
+overlay: samgr stand-in (LD_PRELOAD injector) installed
+wrap: /usr/system/bin/samgr -> /data/samgr.sh
+wrap: /usr/system/bin/samgr -> /data/samgr.sh (stderr to /data/samgr.err)
+```
+
+`wrap_service()` (preinit_test105.c, called at lines 4220-4221) copies the real binary to
+`/data/<name>.bin`, writes `/data/<name>.sh` which execs the copy with
+`LD_PRELOAD=/data/libsetctx.so`, and **bind-mounts the script over the service**.  That works
+only while `/data` is the f2fs userdata the preinit mounted; once HarmonyOS mounts its own
+data image over `/data`, the script cannot exec the copy, so **samgr never starts** and every
+client gets a null ability-manager proxy.  `/data/samgr.err` never even appears, which is the
+smoking gun that samgr never ran.
+
+Two ways forward:
+
+1. disable the two `wrap_service()` calls and let the real samgr run (tried once, but the test
+   image built afterwards did not reach the same stage, so this needs to be redone carefully)
+2. give HarmonyOS a real `access_token_id` device instead of the tmpfs stub the preinit
+   creates (`/dev/access_token_id` on tmpfs reports `avc: denied { ioctl }` and the ioctl
+   fails; the init's `load_access_token_id` then cannot give samgr a token, and the previous
+   session noted "samgr then exits 255")
+
+The second one needs the kernel patches, which is BS.5.
+
+### BS.5 The custom kernel: built, and why it does not boot yet
+
+Built from `LineageOS/android_kernel_oneplus_sm8450` (branch lineage-22.2, Linux 5.10.237,
+1.4 GB) with:
+
+```
+CONFIG_ARCH_WAIPIO=y                 (see below - the critical one)
+CONFIG_DEVTMPFS=y / DEVTMPFS_MOUNT=y
+CONFIG_PID_NS=y / USER_NS=y
+CONFIG_ACCESS_TOKENID=y              (driver ported from Janlay's patch 0001/0002)
+CONFIG_BINDER_SENDER_INFO=y          (+ one-way sender pid patch)
+CONFIG_EROFS_FS=y / F2FS_FS=y / BLK_DEV_LOOP=y / PSTORE_RAM=y
+CONFIG_ANDROID_BINDER_DEVICES="binder,hwbinder,vndbinder"
+```
+
+Result: `Image` = 28,920,320 bytes, **310 modules** built, 0 errors.  The build itself
+survived a long list of tree-specific traps (BS.7), but the kernel still does not execute
+the init: with our kernel the kernel log capture shows the stock kernel, i.e. the image was
+not the one that ran, and with the no-tail image the phone stays on the logo without ever
+producing a preinit rlog.
+
+The one confirmed mistake has already been fixed in the config and has to be re-tested:
+
+```
+# CONFIG_ARCH_WAIPIO is not set      <-- the config started from the GKI base config,
+                                         which has no SoC platform support at all.
+```
+
+With `CONFIG_ARCH_WAIPIO` unset the kernel cannot match the waipio DTB and cannot bring the
+board up; that alone explains a kernel that loads and hangs before any init.  The correct
+config is the GKI base **plus** the tree's own fragments:
+
+```
+make O=out ARCH=arm64 vendor/waipio_GKI.config
+make O=out ARCH=arm64 vendor/oplus/waipio_GKI.config
+make O=out ARCH=arm64 vendor/waipio_consolidate.config
+```
+
+then re-enable the OpenHarmony options.  This is the next thing to test.
+
+A second, also untested option: the previous session built an **OPPO kernel**
+(`/root/m0b/wk/x/Image`, `5.10.236-android12-OP-WILD`, 44.5 MB, clang-r416183c) - the same
+kernel family as stock, therefore module-compatible with the stock vendor_boot.  Its image
+`boot_m0b_preinit.img` boots the phone and runs the preinit's kernel messages (see BS.3) but
+an early kernel without the access-token patches.
+
+### BS.6 vendor_boot packing (a mistake that cost an hour)
+
+A custom `vendor_boot` was needed to carry the 310 modules.  The VNDRBOOT header v4 is
+2128 bytes, **but the vendor ramdisk starts at `page_size` (4096), not at the end of the
+header**:
+
+```
+[ VNDRBOOT header, 2128 bytes ] [ zero pad to 4096 ] [ vendor ramdisk ] [ pad to page ]
+[ dtb ] [ pad to page ] [ pad to 1 MiB ]
+```
+
+Packing the ramdisk right after the 2128-byte header makes the bootloader reject the
+vendor_boot and fall straight back to fastboot.  With the page alignment fixed, our kernel +
+our vendor_boot boots for the full test window (`pack_vendor_boot2.py`).
+
+### BS.7 Build traps in the OPLUS kernel tree (all hit, all worked around)
+
+```
+* `CC := scripts/basic/cc-wrapper $(CC)` is hardcoded in the Makefile (line 581).  The
+  wrapper races when several clang jobs start at once and produces
+  "unable to rename temporary '...o.tmp' to output file '...o': No such file or directory".
+  Comment that line out; the wrapper only adds OPLUS bug-stability checks.
+
+* Building from the GKI base config is wrong: no SoC platform support, no vendor drivers.
+  Merge arch/arm64/configs/vendor/{waipio_GKI.config,oplus/waipio_GKI.config,
+  waipio_consolidate.config}.
+
+* drivers/accesstokenid/access_tokenid.c uses C99 declarations after statements and the tree
+  builds with -Werror=declaration-after-statement.  Add
+  `ccflags-y += -Wno-declaration-after-statement` to drivers/accesstokenid/Makefile.
+
+* drivers/thermal/qcom/thermal_config.c fails -Werror=-Wfortify-source; disable
+  CONFIG_QTI_THERMALZONE_CONFIG_DEBUG.
+
+* drivers/scsi/ufs/ufs-qcom.h has a `static inline void ... { return 0; }` stub that fails
+  -Werror=-Wreturn-type when UFS crypto is disabled.  Remove the `return 0`.
+
+* Keeping UFS built-in drags in crypto-qti / hwkm / clk-debug / gdsc-regulator symbol
+  dependencies and the tree has redefinition conflicts between QTI_CRYPTO_TZ and
+  QTI_HW_KEY_MANAGER.  The Android-correct answer is to keep the SoC/storage drivers as
+  modules and ship them in vendor_boot; only initramfs-level things (EROFS, F2FS, LOOP,
+  DEVTMPFS, PSTORE, binder) need to be built-in.
+
+* Background builds started with `nohup ... &` inside a one-shot `wsl.exe -- bash -c` are
+  killed by SIGHUP when that command returns ("clang: unable to execute command: Hangup").
+  Run the whole build as a foreground long-running command instead (a background job on the
+  Windows side keeps the WSL session alive).
+
+* The 5.10 binder split: struct binder_thread / struct binder_transaction live in
+  drivers/android/binder_internal.h, not binder.c, so the access-token hunks have to be
+  applied there by hand (the rest of Janlay's patch 0001 applies cleanly).
+```
+
+### BS.8 Android restore: what works and what does not
+
+Works (used twice this session):
+
+```
+fastboot flash boot_a        boot.img            # stock, matching the installed system
+fastboot flash vendor_boot_a vendor_boot.img
+fastboot flash dtbo_a        dtbo.img
+fastboot flash recovery_a    recovery.img
+for p in vbmeta vbmeta_a vbmeta_b vbmeta_system{,a,b} vbmeta_vendor{,a,b}; do
+    fastboot flash $p vbmeta_disabled_64k.img    # Flags 2, needed for KernelSU boot images
+done
+fastboot set_active a
+fastboot erase misc
+fastboot reboot
+```
+
+Android then re-formats and re-encrypts an unusable userdata on first boot by itself
+(`fastboot -w` is unusable here: the bundled mke2fs is missing,
+"CreateProcess failed ... Cannot generate image for userdata").
+
+Does **not** work once super has the OpenHarmony layout:
+
+```
+fastboot delete/create-logical-partition -> "Could not open super partition"
+fastboot wipe-super super_empty.img      -> "[liblp] Invalid partition metadata header
+                                             struct size"
+dd of=/dev/block/sda6 (TWRP)             -> "0 bytes copied", contents unchanged
+```
+
+liblp cannot parse the OpenHarmony super's metadata any more.  Restoring ColorOS therefore
+needs either (a) a full `super.img` written through `fastboot flash super`, or (b) QFIL/EDL
+with the OFP package, whose `IMAGES/` directory ships `prog_firehose_ddr.elf`, the
+`rawprogram*.xml` / `patch*.xml` files and `super_meta.10010111.raw`.
+`super_meta.raw` is 0 bytes in that package - the real metadata is
+`super_meta.10010111.raw` (6736 bytes: geometry at 0, metadata slot at 0x1000).
+
+At the time of writing the phone was left in TWRP with the OpenHarmony super and was being
+restored by hand, so a next session should start by checking whether Android came back.
+
+### BS.9 Artifacts worth keeping (all on the machine unless noted)
+
+```
+/root/super/super_raw.img                   OpenHarmony super, 11,274,289,152 bytes
+/root/m0b/ohos_boot/preinit_test105.c       the working 5,112-line harness (v205)
+/root/m0b/ohos_boot/preinit_test105         its compiled aarch64 binary
+/root/m0b/wk/x/Image                        OPPO kernel 5.10.236-android12-OP-WILD (44.5 MB)
+/root/m0b/ohos_boot/t105_rd.lz4             the ramdisk that runs the harness
+/root/m0b/ohos_boot/vendor_boot_ours.img    vendor_boot carrying 310 modules (page-aligned)
+/root/sm8450-kernel                          LineageOS sm8450 tree (5.10.237, patched)
+/root/sm8450-out                             its build output (Image + 310 modules)
+E:\1+10pro\_tmp\oh\                          the 13.8 GB HarmonyOS image set
+E:\1+10pro\_fishan155\images\                ColorOS fastboot ROM (restore source)
+E:\1+10pro\NE2210...IMAGES\                  OFP package with firehose + rawprogram XMLs
+```
+
+Helper scripts written this session live in `E:\1+10pro\1+10pro[HMOS]\m0b\`, most useful:
+`pack_vendor_boot2.py` (page-aligned vendor_boot with modules), `pack_no_tail.sh`,
+`scan_logdump.sh`, `parse_lp_meta2.py`, `patch_binder_manual.py`, `disable_samgr_wrap.py`.
+
+### BS.10 Where the port actually stands
+
+```
+solved:  per-slot vbmeta (9 partitions, Flags 2)
+solved:  the 182 MiB AVB tail trap - custom images must not carry it
+solved:  observation: logdump offset 0 (preinit rlog) and offset 4 MiB (kernel log)
+solved:  HarmonyOS init runs as PID 1, hilogd starts, services are launched
+open:    samgr never runs - its binary is replaced by a wrapper whose /data copy is gone
+open:    custom kernel boots a kernel but not our init; ARCH_WAIPIO was missing and is now
+         enabled, so the next test is the first real one
+open:    /dev/bbox (SetBootStage) and the hilogd unix socket are still missing
+open:    display HAL - never started
+```
+
+The distance to a HarmonyOS desktop is still the kernel (access_token / bbox / binder sender
+info) plus the display HAL, but the debug loop is now sane: every experiment has a boot
+image without an AVB tail and a readable log, and the HarmonyOS side of the boot is known to
+reach PID 1 with hilogd running.
