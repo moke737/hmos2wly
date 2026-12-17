@@ -6444,3 +6444,234 @@ The distance to a HarmonyOS desktop is still the kernel (access_token / bbox / b
 info) plus the display HAL, but the debug loop is now sane: every experiment has a boot
 image without an AVB tail and a readable log, and the HarmonyOS side of the boot is known to
 reach PID 1 with hilogd running.
+
+---
+
+## Appendix BT. The official OnePlus 10 Pro kernel source was found; it builds with the access-token patches and the stock release string
+
+Written on 2026-12-14, three weeks after appendix BS.  No new HarmonyOS-on-OnePlus-10-Pro
+success was found, so the reference cases are still the same three:
+
+* Janlay's SM-G986N (Samsung S20+): a **LineageOS kernel** with the access-token / binder
+  sender-info / display patches plus the OpenHarmony super partition;
+* `hmos2sweet` (Redmi Note 10 Pro): a **LineageOS 4.14 kernel** with ~31 driver patch
+  groups;
+* RryanLyu's OnePlus Ace 5 (SM8650): HarmonyOS 6 with a fixed GPU driver.
+
+The common pattern is **community/vendor kernel + patches**, not an unmodified stock kernel.
+What changed this session is that the *right* kernel base was finally found: the official
+OnePlus OSS kernel for this exact device, which (unlike the LineageOS tree used in BS.5)
+shares the stock image's source, version and ABI, so the stock vendor_boot modules keep
+working and the boot chain no longer has to be rebuilt around modules we compiled ourselves.
+
+### BT.1 The two official repositories
+
+```
+OnePlusOSS/android_kernel_common_oneplus_sm8450
+    branch oneplus/sm8450_b_16.0_oneplus_10_pro
+    HEAD   8f29664f1 "Synchronize code for OnePlus NE2210_16.0.3.520(CN01)
+                      NE2211_16.0.3.520(EX01) NE2213_16.0.3.520(EX01)
+                      Based on QCOM release TAG:android12-5.10-2025-05_r4"
+    Linux  5.10.236   (1.3 GB, 71k files)
+
+OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8450
+    same branch, 382 MB:
+      kernel_platform/{build,oplus,qcom}
+      vendor/{oplus,qcom}
+```
+
+Branches also exist for `sm8450_s_12.1_10_pro`, `u_14.0.0_oneplus_10pro`,
+`v_15.0.0_oneplus_10_pro` and `b_16.0_oneplus_10_pro` (Android 16, matching the phone's
+ColorOS 17, and the exact version the QFIL ROM in `E:\1+10pro\NE2210domestic_...` carries:
+16.0.3.520).
+
+### BT.2 What the OSS release does and does not contain
+
+The common repo is the **GKI tree**; it has the OpenHarmony hooks already in place
+(`init/Kconfig` sources `kernel/oplus_cpu/sched/Kconfig`, `kernel/oplus_cpu/` exists) but:
+
+```
+kernel/oplus_cpu/                      empty directory
+vendor/oplus/kernel/prebuilt/          empty
+kernel_platform/oplus/                 only build/, config/, dts_check/  (no driver sources)
+```
+
+The OPLUS vendor kernel sources and the prebuilt toolchain are **not published**, which is
+the long-standing "OnePlus source does not compile" complaint.  Consequences:
+
+* the device's extracted config (`stock_kernel_config.txt`, 2000 entries) cannot be used
+  as-is: `olddefconfig` fails on the missing `kernel/oplus_cpu/sched/Kconfig`.  Removing
+  that one `source` line in `init/Kconfig` makes the config work with the GKI tree;
+* the official `oplus/build/oplus_build_kernel.sh` pipeline (which needs
+  `vendor/oplus/kernel/prebuilt/vendorsetup.sh` and the prebuilt clang-r416183c) cannot be
+  run from the published files;
+* therefore we build the **GKI part only** and keep the **stock vendor_boot** (the stock
+  modules are ABI-compatible because the release string is pinned to the stock one - BT.4).
+
+The OPLUS configuration fragments that do exist are useful:
+`kernel_platform/oplus/config/waipio_oplus.config` and `modules.list.oplus`.
+
+### BT.3 Platform assembly used to build
+
+```
+/root/kp16/kernel_platform/common   = OnePlusOSS android_kernel_common_oneplus_sm8450
+/root/kp16/kernel_platform/{build,oplus,qcom}
+                                    = from the modules_and_devicetree repo
+/root/kp16/vendor                   = from the modules_and_devicetree repo
+/root/kp16/out                      = build output
+```
+
+`scripts/2026-12-14/assemble_platform.sh` does the copy.
+
+### BT.4 The build recipe that produced a bootable-shape, stock-ABI kernel
+
+```sh
+C=/root/kp16/kernel_platform/common
+O=/root/kp16/out
+
+# 1. config: device's own config + OpenHarmony options
+cp /root/m0b/stock_kernel_config.txt $O/.config
+$C/scripts/config --file $O/.config \
+    -e ACCESS_TOKENID -e BINDER_SENDER_INFO -e PID_NS -e USER_NS \
+    -e PSTORE_RAM -e DEVTMPFS -e DEVTMPFS_MOUNT \
+    --set-str ANDROID_BINDER_DEVICES "binder,hwbinder,vndbinder"
+$C/scripts/config --file $O/.config --set-str LOCALVERSION "-o-g5012cb8f472f"
+$C/scripts/config --file $O/.config -d LOCALVERSION_AUTO
+$C/scripts/config --file $O/.config -d KGDB -d KGDB_SERIAL_CONSOLE
+
+make O=$O ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+
+# 2. patches: Janlay 0001 (access token + binder) and hmos2sweet 0009 (async sender pid)
+#    applied with patch -p1, then the binder_internal.h / binder.c hunks by hand
+#    (scripts/2026-12-14/patch_binder_op16.py) exactly as in appendix BS.7
+
+# 3. build
+make O=$O ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- -j4 Image
+```
+
+Result:
+
+```
+Image                44,247,552 bytes
+Linux version        5.10.236-o-g5012cb8f472f (root@moke)
+                      (Ubuntu clang version 18.1.3, Ubuntu LLD 18.1.3) #1 SMP PREEMPT
+CONFIG_ACCESS_TOKENID=y   CONFIG_BINDER_SENDER_INFO=y
+CONFIG_PID_NS=y           CONFIG_USER_NS=y
+CONFIG_MODVERSIONS=y
+```
+
+The five build fixes that were needed (all in `scripts/2026-12-14/`):
+
+1. **clang 18 vs `asm("sp")`** - `arch/arm64/include/asm/stack_pointer.h` uses
+   `register unsigned long current_stack_pointer asm("sp");`, which clang 18 rejects
+   ("register 'sp' unsuitable for global register variables").  Replaced with a statement
+   expression:
+   ```c
+   #if defined(__clang__) && __clang_major__ >= 18
+   #define current_stack_pointer ({ unsigned long __sp; \
+           asm volatile("mov %0, sp" : "=r" (__sp)); __sp; })
+   #else
+   register unsigned long current_stack_pointer asm ("sp");
+   #endif
+   ```
+2. **clang 18 vs `"I"` immediate** - `arch/arm64/include/asm/kgdb.h`:
+   `asm ("brk %0" : : "I" (KGDB_COMPILED_DBG_BRK_IMM))` fails with "value '1025' out of
+   range for constraint 'I'"; change `"I"` to `"i"` (and `-d KGDB`).
+3. **vdso built for the host** - without `CROSS_COMPILE=aarch64-linux-gnu-` the vdso ends up
+   compiled with the x86 target and fails with "unknown register name 'x1' in asm".
+   Always pass `CROSS_COMPILE=aarch64-linux-gnu-` together with `LLVM=1`.
+4. **C99 declaration-after-statement** - `drivers/accesstokenid/Makefile`:
+   `ccflags-y += -Wno-declaration-after-statement` (same fix as BS.7).
+5. **`+` in the release string** - a dirty tree makes `scripts/setlocalversion` append `+`
+   (`5.10.236-o-g5012cb8f472f+`), which breaks module matching.  Two things are needed:
+   commit every change in the tree, replace `scripts/setlocalversion` with a stub that
+   prints nothing, and pin the string with the top-level Makefile:
+   `EXTRAVERSION = -o-g5012cb8f472f`.  (`CONFIG_LOCALVERSION` + olddefconfig alone did
+   *not* change `kernel.release` on this tree.)  After that:
+   ```
+   $ cat /root/kp16/out/include/config/kernel.release
+   5.10.236-o-g5012cb8f472f
+   ```
+
+### BT.5 Why the stock release string matters
+
+The stock kernel is `5.10.236-o-g5012cb8f472f` and its modules (`ufs_qcom.ko`,
+`ufs-qcom-ice.ko`, ... in the stock vendor_boot) were built against that vermagic and those
+CONFIG_MODVERSIONS CRCs.  Any other release string (`5.10.237-g7193452e9270-dirty` from the
+LineageOS tree, or even a clean `5.10.236`) makes every stock module fail with
+`Unknown symbol ... (err -2)` and forces a custom vendor_boot with our own modules - the
+detour taken in BS.5/BS.6.  With the string pinned, the stock vendor_boot can stay, so the
+only difference from a stock boot is the four options and the access-token patches.
+
+Note that CONFIG_MODVERSIONS CRCs are derived from the source and config, not from the
+compiler, so building with clang 18 instead of OPPO's clang-r416183c is acceptable for
+module ABI as long as the tree, config and release string match.
+
+### BT.6 Test image built (not yet tested)
+
+```
+kernel:  /root/kp16/out/arch/arm64/boot/Image              44,247,552 bytes
+ramdisk: /root/m0b/ohos_boot/t105_rd.lz4                       380,468 bytes (test105)
+tail:    none                                                (appendix BS.1)
+boot.img: E:\1+10pro\_tmp\oh_op16.img                        44,634,112 bytes
+vendor_boot: stock, untouched
+super:   /root/super/super_raw.img (OpenHarmony layout)
+data:    plain f2fs + /data/hmos (the seven image files)
+```
+
+Package command: `scripts/2026-12-14/pack_op16_boot.sh`.
+
+Test plan for next time (30 min, three forced reboots):
+
+1. phone to fastboot; flash `boot_a = oh_op16.img`; keep stock `vendor_boot_a`,
+   the nine disabled vbmetas and `set_active a`;
+2. flash `super = super_raw.img` (11.27 GB) if ColorOS was restored; `make_f2fs` the
+   userdata and push the images if `/data` was restored;
+3. boot; wait two minutes; the logdump 4 MiB area must show
+   `Linux version 5.10.236-o-g5012cb8f472f ... (root@moke)` (our kernel, not the stock one)
+   and `hmos-preinit ... modules: 144 entries, ok=144`; then the HarmonyOS init messages;
+4. the decisive check: does `SAMGR: samgrClient regObject=null` disappear, and does
+   `[pid=1][Init] ... bootevent.samgr.ready` get set?  That is the access-token patch
+   doing its job.  If samgr still fails, apply BT.4 of appendix BS (disable
+   `wrap_service("samgr")` in test105) before drawing conclusions.
+
+If the kernel does not reach the init (the logdump 4 MiB area stays stock or empty), the
+next step is the kernel-side boot marker from appendix BS.5: a one-line `late_initcall`
+that writes a magic string to the logdump block device (major 8, the logdump minor can be
+read from `ls -l /dev/block/by-name/logdump` in TWRP) - it tells "kernel started" apart from
+"init did not run" without depending on any userspace.
+
+### BT.7 Artifacts and commits
+
+```
+/root/op16-kernel           GKI common (OnePlusOSS, b_16.0)
+/root/op16-mods             modules + devicetree repo (build/oplus/qcom + vendor)
+/root/kp16                  assembled platform + build output
+/root/kp16/kernel_platform/common   git commits (on top of 8f29664f1):
+    517bb3b7b  OpenHarmony access token + binder sender info
+    caed89eeb  arm64: stack pointer access for clang 18
+    3e0bb974d  arm64: clang 18 kgdb immediate fix
+    597724ef4  accesstokenid: allow C99 declarations
+/root/m0b/ohos_boot/preinit_test105.c   the working preinit harness (v205)
+/root/super/super_raw.img               OpenHarmony super
+E:\1+10pro\_tmp\oh_op16.img             test boot image (this session)
+```
+
+Scripts from this session are under `scripts/2026-12-14/` in this repository.
+
+### BT.8 Where this leaves the port
+
+```
+solved:  per-slot vbmeta, the AVB-tail trap, the logdump channels (BR, BS)
+solved:  HarmonyOS init runs as PID 1 with hilogd on the stock kernel + OH super (BS.3)
+solved:  the right kernel base: official OnePlus 10 Pro 5.10.236 OSS tree (BT)
+solved:  it builds with access_token + binder sender-info, stock release string (BT.4)
+open:    the test - does the patched kernel boot and does samgr come up (BT.6)
+open:    /dev/bbox (SetBootStage) and the hilogd unix socket
+open:    display HAL (hmos2sweet's 10-display patches are the place to start)
+```
+
+The build loop is now: patch the official tree -> build 44 MB `Image` -> pack with the
+test105 ramdisk (no tail) -> keep the stock vendor_boot -> test -> read logdump.  No more
+module incompatibility, no more vendor_boot packing, and the kernel version claims to be
+the stock one while carrying the access-token driver.
